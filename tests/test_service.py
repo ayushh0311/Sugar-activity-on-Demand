@@ -21,6 +21,7 @@ from service.jobs import STATUS_CANCELLED
 from service.jobs import STATUS_FAILED
 from service.jobs import STATUS_FINISHED
 from service.jobs import STATUS_GENERATING
+from service.queue import AODJobQueue
 from service.sessions import AODSessionStore
 from service.sessions import AODRevision
 from service.sessions import ROLE_ASSISTANT
@@ -55,6 +56,46 @@ class TestAodService(unittest.TestCase):
     def tearDown(self):
         self.service.shutdown()
         shutil.rmtree(self.root)
+
+    def test_full_queue_rejects_jobs_without_saving_or_notifying(self):
+        spec = ActivitySpec('Queue Demo', 'Tell a story.', 'creation', 'MIT')
+        session = self.session_store.create_session(spec)
+        failed = AODJob.create(spec, provider_name='local-template',
+                               session_id=session.session_id)
+        failed.draft_activity_source = '# unfinished draft'
+        failed.fail('Generation failed')
+        self.store.save(failed)
+        started = threading.Event()
+        release = threading.Event()
+        events = []
+
+        def run(job):
+            started.set()
+            release.wait(10)
+
+        queue = self.service._queue = AODJobQueue(run, max_queued=1)
+        try:
+            queue.submit('running')
+            self.assertTrue(started.wait(5))
+            queue.submit('pending')
+            with self.assertRaisesRegex(RuntimeError, 'queue is full'):
+                self.service.submit_activity(
+                    spec, provider_name='local-template',
+                    callback=events.append)
+            with self.assertRaisesRegex(RuntimeError, 'queue is full'):
+                self.service.resume_repair(
+                    failed.job_id, callback=events.append)
+        finally:
+            release.set()
+            queue.join()
+
+        self.assertEqual([], events)
+        self.assertEqual([], self.service.list_jobs())
+        self.assertEqual([failed.job_id],
+                         [job.job_id for job in self.store.list_jobs()])
+        self.assertEqual(1, len(self.service.list_sessions()))
+        restored = self.service.get_session(session.session_id)
+        self.assertEqual([], restored.messages)
 
     def test_submit_activity_runs_job_and_persists_summary(self):
         events = []

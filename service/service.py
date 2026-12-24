@@ -86,37 +86,20 @@ class AODService:
         provider_name = normalize_provider_name(provider_name)
         if provider_name == 'default':
             provider_name = self.preferred_provider_name()
-        session = self._ensure_session(spec, session_id)
-        prompt_text = user_prompt or spec.prompt
         job = AODJob.create(
             spec,
             provider_name=provider_name,
             use_rag=use_rag,
             validate_code=validate_code,
             output_root=output_root,
-            session_id=session.session_id,
+            session_id=session_id,
             parent_revision_id=parent_revision_id,
-            user_prompt=prompt_text,
+            user_prompt=user_prompt or spec.prompt,
             enhance=enhance,
             reference_image_data=reference_image_data,
             reference_image_mime_type=reference_image_mime_type,
         )
-        if callback is not None:
-            self.watch(job.job_id, callback)
-
-        with self._lock:
-            self._jobs[job.job_id] = job
-            provider = self._provider_overrides.get(provider_name)
-            if provider is None:
-                provider = self._load_saved_provider(provider_name)
-            if provider is not None:
-                self._job_providers[job.job_id] = provider
-            self._store.save(job)
-
-        self._record_user_prompt(session.session_id, job, prompt_text)
-        self._notify(job)
-        self._queue.submit(job)
-        return job
+        return self._submit_job(job, callback)
 
     def resume_repair(self, failed_job_id, callback=None):
         """Continue repairing the preserved draft of a failed job.
@@ -152,6 +135,17 @@ class AODService:
         job.repair_diagnostics = dict(source_job.repair_diagnostics or {})
         job.repair_plan = dict(source_job.repair_plan or {})
         job.repair_history = list(source_job.repair_history or [])
+        return self._submit_job(job, callback)
+
+    def _submit_job(self, job, callback):
+        self._queue.submit(
+            job, prepare=lambda: self._prepare_job(job, callback))
+        return job
+
+    def _prepare_job(self, job, callback):
+        if not job.is_resume:
+            session = self._ensure_session(job.spec, job.session_id)
+            job.session_id = session.session_id
 
         if callback is not None:
             self.watch(job.job_id, callback)
@@ -165,7 +159,9 @@ class AODService:
                 self._job_providers[job.job_id] = provider
             self._store.save(job)
 
-        if job.session_id:
+        if not job.is_resume:
+            self._record_user_prompt(job.session_id, job, job.user_prompt)
+        elif job.session_id:
             # Leave a transcript record, mirroring submit_activity's status
             # half; without it the session jumps from the failure straight
             # to a finished result with no trace of the continuation.
@@ -178,8 +174,6 @@ class AODService:
                 ),
             ])
         self._notify(job)
-        self._queue.submit(job)
-        return job
 
     def watch(self, job_id, callback):
         with self._lock:

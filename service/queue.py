@@ -16,21 +16,32 @@ class AODJobQueue:
     def __init__(self, runner, worker_count=1, max_queued=_MAX_QUEUED_JOBS):
         self._runner = runner
         self._worker_count = max(1, worker_count)
-        self._queue = queue.Queue(maxsize=max_queued)
+        # Count jobs being prepared or waiting, excluding stop markers.
+        self._max_queued = max_queued
+        self._slots = (threading.BoundedSemaphore(max_queued)
+                       if max_queued > 0 else None)
+        self._queue = queue.Queue()
         self._workers = []
         self._shutdown = threading.Event()
         self._lock = threading.Lock()
 
-    def submit(self, job):
-        self.start()
-        try:
-            self._queue.put_nowait(job)
-        except queue.Full:
+    def submit(self, job, *, prepare=None):
+        """Reserve capacity before preparing a job and making it runnable."""
+        if self._slots is not None and not self._slots.acquire(blocking=False):
             raise RuntimeError(
                 'Activity-on-Demand job queue is full (%d pending). '
                 'Wait for running jobs to finish before submitting more.'
-                % self._queue.maxsize
+                % self._max_queued
             )
+        try:
+            if prepare is not None:
+                prepare()
+            self.start()
+            self._queue.put_nowait(job)
+        except BaseException:
+            if self._slots is not None:
+                self._slots.release()
+            raise
 
     def start(self):
         with self._lock:
@@ -69,6 +80,8 @@ class AODJobQueue:
             try:
                 if job is None:
                     return
+                if self._slots is not None:
+                    self._slots.release()
                 self._runner(job)
             except Exception:
                 logging.exception('Activity-on-Demand worker crashed')
